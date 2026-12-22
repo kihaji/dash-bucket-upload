@@ -25,6 +25,10 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
 ]
 
+[project.optional-dependencies]
+# Dash 4.2 introduced the FastAPI backend, but it breaks custom routes there.
+fastapi = ["dash[fastapi]>=4.3.0,<5"]
+
 [project.urls]
 Homepage = "https://github.com/kihaji/dash-bucket-upload"
 Documentation = "https://kihaji.github.io/dash-bucket-upload/"
@@ -32,8 +36,8 @@ Documentation = "https://kihaji.github.io/dash-bucket-upload/"
 [dependency-groups]
 dev = [
     "pytest>=9.0.0,<10",
-    "dash[testing]>=3.4,<4",
-    "selenium>=4.1,<4.3",
+    "dash[testing,fastapi]>=4.3,<5",
+    "httpx>=0.27",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.20",
     "moto[server]>=5.0",

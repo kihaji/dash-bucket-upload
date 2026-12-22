@@ -12,7 +12,8 @@ jobs:
     strategy:
       matrix:
         python-version: ['3.12', '3.13', '3.14']
-        dash-version: ['3.4.0', '4.3.0']
+        # oldest tested, first with a usable FastAPI backend, latest tested
+        dash-version: ['3.4.0', '4.3.0', '4.5.2']
 
     steps:
       - uses: actions/checkout@v4
@@ -47,9 +48,17 @@ jobs:
         run: |
           uv sync
           uv pip install "dash[testing]==${{ matrix.dash-version }}"
-          # dash 4.x [testing] pulls percy-python-selenium, whose top-level `percy` module
-          # clobbers percy 2.0.2's; dash.testing.browser needs percy.Runner from the latter
-          uv pip install --reinstall percy==2.0.2
+          # `uv run` would otherwise re-sync to uv.lock and undo the line above
+          echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+
+      # The dev group's percy-python-selenium overwrites the `percy` module that
+      # Dash 3's testing plugin needs (percy.Runner)
+      - name: Restore percy for Dash 3
+        if: startsWith(matrix.dash-version, '3.')
+        run: uv pip install --reinstall percy==2.0.2
+
+      - name: Verify the matrix Dash version is the one under test
+        run: uv run python -c "import dash; assert dash.__version__ == '${{ matrix.dash-version }}', dash.__version__"
 
       - name: Run ruff linter
         run: uv run ruff check .
