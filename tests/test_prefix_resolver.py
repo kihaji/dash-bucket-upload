@@ -47,8 +47,8 @@ def put_direct_parts(client, user, body, payload_parts):
 
 
 @pytest.fixture
-def resolving_manager(flask_app, s3, moto_endpoint):
-    return make_manager(flask_app, moto_endpoint, mode = 'direct', prefix_resolver = by_user)
+def resolving_manager(app, s3, moto_endpoint):
+    return make_manager(app, moto_endpoint, mode = 'direct', prefix_resolver = by_user)
 
 
 def test_create_places_key_under_the_callers_prefix(resolving_manager, client):
@@ -92,8 +92,8 @@ def test_other_user_cannot_abort_an_upload(resolving_manager, client, s3):
     assert [u['Key'] for u in uploads] == [body['key']]
 
 
-def test_other_user_cannot_relay_parts_into_an_upload(flask_app, s3, moto_endpoint, client):
-    make_manager(flask_app, moto_endpoint, mode = 'relay', prefix_resolver = by_user)
+def test_other_user_cannot_relay_parts_into_an_upload(app, s3, moto_endpoint, client):
+    make_manager(app, moto_endpoint, mode = 'relay', prefix_resolver = by_user)
     body = create(client, 'alice')
     path = f"{API}/part?uploadId=default&key={body['key']}&s3UploadId={body['s3UploadId']}&partNumber=1"
 
@@ -106,8 +106,8 @@ def test_a_caller_without_a_prefix_is_refused(resolving_manager, client):
     assert resp.status_code == 403
 
 
-def test_resolver_can_be_set_per_registered_config(flask_app, s3, moto_endpoint, client):
-    mgr = make_manager(flask_app, moto_endpoint)
+def test_resolver_can_be_set_per_registered_config(app, s3, moto_endpoint, client):
+    mgr = make_manager(app, moto_endpoint)
     mgr.register('workspace', prefix_resolver = lambda request, config: f"{config.prefix}/ws-{request.headers['X-User']}")
 
     assert create(client, 'alice', upload_id = 'workspace')['key'].startswith('incoming/ws-alice/')
@@ -116,8 +116,8 @@ def test_resolver_can_be_set_per_registered_config(flask_app, s3, moto_endpoint,
 
 
 @pytest.mark.parametrize('blank', ['', '/', '  '])
-def test_a_blank_resolved_prefix_is_refused(flask_app, s3, moto_endpoint, client, blank):
+def test_a_blank_resolved_prefix_is_refused(app, s3, moto_endpoint, client, blank):
     # A blank prefix would put every such caller in the bucket root, together.
-    make_manager(flask_app, moto_endpoint, prefix_resolver = lambda request, config: blank)
+    make_manager(app, moto_endpoint, prefix_resolver = lambda request, config: blank)
     resp = client.post(f'{API}/create', json = {'uploadId': 'default', 'filename': 'a.bin', 'size': 1})
     assert resp.status_code == 403

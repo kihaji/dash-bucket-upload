@@ -15,8 +15,11 @@
 
 The upload routes are **open by default**: anyone who can reach the Dash server
 can upload to the bucket. Pass `auth_check`, a function that receives the
-`flask.Request` and returns `True` to allow it. It runs before every route;
-returning `False` answers HTTP 403.
+request and returns `True` to allow it. It runs before every route; returning
+`False` answers HTTP 403.
+
+The request is a `flask.Request` on the Flask backend and a `fastapi.Request`
+on [FastAPI](backends.md#hooks), where the hook may also be `async`.
 
 === "Flask-Login"
 
@@ -39,7 +42,21 @@ returning `False` answers HTTP 403.
                         and request.authorization.username in UPLOADERS)
     ```
 
-=== "Header or token"
+=== "FastAPI"
+
+    ```python
+    async def check(request):                    # fastapi.Request; async is optional
+        user = await load_user(request.cookies.get('session'))   # your own lookup
+        return user is not None
+
+    BucketUploadManager(app, ..., auth_check = check)
+    ```
+
+    Always set `auth_check` on FastAPI: before Dash 4.5, authentication that is
+    installed as a Dash `before_request` hook runs only for Dash's own routes, not
+    for the upload routes.
+
+=== "Cookie token"
 
     ```python
     import hmac
@@ -71,7 +88,7 @@ another user's key and upload ID can sign parts for, complete or abort that
 upload.
 
 Pass `prefix_resolver` to resolve the prefix per request instead. It receives
-the `flask.Request` and the `UploadConfig`, and returns the key prefix for the
+the request (as for `auth_check`) and the `UploadConfig`, and returns the key prefix for the
 caller making the request:
 
 ```python
@@ -148,6 +165,13 @@ upload takes:
 gunicorn app:server --workers 4 --threads 8 --timeout 120
 ```
 
+On the [FastAPI backend](backends.md) a part doesn't hold a worker while it is
+being received; only forwarding it to the bucket uses a thread:
+
+```bash
+uvicorn app:server --workers 4
+```
+
 The manager's bucket client times out connections after 5 seconds and makes at
 most 3 attempts, so an unreachable store fails in about 18 seconds, inside
 gunicorn's default 30-second worker timeout. See
@@ -181,7 +205,8 @@ for files up to about 150 GB, larger above that. Raise body limits accordingly:
     </Location>
     ```
 
-If your Flask app sets `MAX_CONTENT_LENGTH`, keep it above the part size too.
+If your app limits request bodies itself (Flask's `MAX_CONTENT_LENGTH`, or a
+FastAPI middleware), keep it above the part size too.
 
 For **both modes**, make the proxy's upstream timeout longer than the bucket
 client's worst case (about 18 seconds by default). Otherwise a slow or
@@ -190,14 +215,14 @@ library's JSON error. See [Troubleshooting](troubleshooting.md#502-or-504-from-c
 
 ### Serving Dash under a path prefix
 
-The manager mounts its routes at `url_prefix` on the Flask server; it does not
+The manager mounts its routes at `url_prefix` on the app's server; it does not
 read Dash's pathname settings. Which value to change depends on whether the
 proxy strips the prefix:
 
-=== "Flask serves the prefix"
+=== "Dash serves the prefix"
 
-    The app uses `url_base_pathname` (or `routes_pathname_prefix`), and Flask
-    itself answers under `/tools/`. Put the routes there too:
+    The app uses `url_base_pathname` (or `routes_pathname_prefix`), and the
+    server itself answers under `/tools/`. Put the routes there too:
 
     ```python
     app = Dash(__name__, url_base_pathname = '/tools/')
@@ -208,12 +233,12 @@ proxy strips the prefix:
 === "The proxy strips the prefix"
 
     The app uses only `requests_pathname_prefix`: the browser requests
-    `/tools/...`, the proxy removes `/tools`, and Flask sees `/...`. Keep the
-    routes where Flask sees them and tell the component the browser-facing path:
+    `/tools/...`, the proxy removes `/tools`, and the server sees `/...`. Keep
+    the routes where the server sees them and tell the component the browser-facing path:
 
     ```python
     app = Dash(__name__, requests_pathname_prefix = '/tools/')
-    mgr = BucketUploadManager(app, ...)                       # Flask route: /dash-bucket-upload
+    mgr = BucketUploadManager(app, ...)                       # server route: /dash-bucket-upload
     BucketUpload(id = 'up', manager = mgr,
                  api_path = '/tools/dash-bucket-upload')      # browser URL
     ```

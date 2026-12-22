@@ -1,4 +1,4 @@
-"""Relay-mode round trip: parts stream through the Flask route into the
+"""Relay-mode round trip: parts stream through the server route into the
 bucket; the whole file is never buffered."""
 from .conftest import BUCKET
 
@@ -67,7 +67,7 @@ def test_part_rejects_bad_part_number(relay_manager, client):
         assert resp.status_code == 400, bad
 
 
-def test_part_size_cap_enforced(relay_manager, flask_app, s3, moto_endpoint, client):
+def test_part_size_cap_enforced(relay_manager, app, s3, moto_endpoint, client):
     # Re-register with a tiny part size so the cap is testable without
     # shipping hundreds of MB through the test client.
     relay_manager.register('tiny', part_size = 1024)

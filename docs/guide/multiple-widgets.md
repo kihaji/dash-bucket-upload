@@ -125,5 +125,5 @@ BucketUpload(id = 'a', manager = aws)
 BucketUpload(id = 'b', manager = lab)
 ```
 
-Two managers with the same `url_prefix` fail at startup, because Flask won't
-register two blueprints with the same name.
+Two managers with the same `url_prefix` fail at startup with a
+`ValueError`.

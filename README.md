@@ -34,6 +34,18 @@ full API reference, and [troubleshooting](https://kihaji.github.io/dash-bucket-u
 pip install dash-bucket-upload      # or: uv add dash-bucket-upload
 ```
 
+Works with Dash 3 and 4 on the default Flask backend, and with Dash's FastAPI
+backend on Dash 4.3 or newer:
+
+```bash
+pip install "dash-bucket-upload[fastapi]"
+```
+
+```python
+app = Dash(__name__, backend = 'fastapi')
+mgr = BucketUploadManager(app, ...)       # detects the backend; same API
+```
+
 ## Quickstart
 
 ```python
@@ -167,6 +179,8 @@ automatically.
   from flask_login import current_user
   BucketUploadManager(app, ..., auth_check = lambda request: current_user.is_authenticated)
   ```
+
+  On FastAPI the hook receives a `fastapi.Request` and may be `async`.
 
 - **Per-user prefixes.** With several users on one bucket, pass
   `prefix_resolver = lambda request, config: ...` to put each caller's uploads

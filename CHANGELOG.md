@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 (2026-12-22)
+
+- FastAPI support: `BucketUploadManager` now works with Dash's FastAPI backend
+  (`Dash(__name__, backend = 'fastapi')`) as well as Flask, in both direct and
+  relay mode. The backend is detected from the app; nothing changes for Flask
+  apps. Needs Dash 4.3 or newer: `pip install "dash-bucket-upload[fastapi]"`.
+  See [Flask or FastAPI](https://kihaji.github.io/dash-bucket-upload/guide/backends/).
+- On FastAPI, `auth_check` and `prefix_resolver` receive a `fastapi.Request`
+  and may be `async`. On Flask, an `async` hook now raises an error; previously
+  an `async` `auth_check` allowed every request.
+- Development dependencies updated to clear all known advisories (Dash 4.5,
+  selenium 4.52, urllib3 2, jsdom 29).
+
 ## 0.2.0 (2026-11-05)
 
 - `prefix_resolver` on `BucketUploadManager` and `register()`: a

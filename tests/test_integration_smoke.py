@@ -9,20 +9,32 @@ import os
 
 import pytest
 
+from .conftest import dash_has_fastapi
+
 pytestmark = pytest.mark.skipif(
     os.environ.get('BUCKET_UPLOAD_BROWSER_TESTS') != '1',
     reason = 'browser smoke tests are opt-in: set BUCKET_UPLOAD_BROWSER_TESTS=1',
 )
 
 
-def test_upload_via_browser(dash_duo, s3, moto_endpoint, tmp_path):
+@pytest.fixture(params = ['flask', 'fastapi'])
+def backend_kwargs(request):
+    """`Dash(...)` arguments selecting each backend (Dash 3 has no `backend=`)."""
+    if request.param == 'flask':
+        return {}
+    if not dash_has_fastapi():
+        pytest.skip('this Dash version has no usable FastAPI backend')
+    return {'backend': 'fastapi'}
+
+
+def test_upload_via_browser(backend_kwargs, dash_duo, s3, moto_endpoint, tmp_path):
     from dash import Dash, Input, Output, html
 
     from dash_bucket_upload import BucketUpload, BucketUploadManager
 
     from .conftest import ACCESS_KEY, BUCKET, REGION, SECRET_KEY
 
-    app = Dash(__name__)
+    app = Dash(__name__, **backend_kwargs)
     mgr = BucketUploadManager(
         app,
         endpoint_url = moto_endpoint,
@@ -62,14 +74,14 @@ def test_upload_via_browser(dash_duo, s3, moto_endpoint, tmp_path):
     assert stored == payload
 
 
-def test_reset_clears_ui_but_keeps_uploaded_objects(dash_duo, s3, moto_endpoint, tmp_path):
+def test_reset_clears_ui_but_keeps_uploaded_objects(backend_kwargs, dash_duo, s3, moto_endpoint, tmp_path):
     from dash import Dash, Input, Output, html
 
     from dash_bucket_upload import BucketUpload, BucketUploadManager
 
     from .conftest import ACCESS_KEY, BUCKET, REGION, SECRET_KEY
 
-    app = Dash(__name__)
+    app = Dash(__name__, **backend_kwargs)
     mgr = BucketUploadManager(
         app,
         endpoint_url = moto_endpoint,
