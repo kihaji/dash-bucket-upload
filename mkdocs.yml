@@ -35,6 +35,7 @@ nav:
   - Home: index.md
   - Guide:
       - Getting started: guide/getting-started.md
+      - Flask or FastAPI: guide/backends.md
       - Choosing a transport: guide/transports.md
       - S3-compatible stores: guide/stores.md
       - Callbacks and outputs: guide/callbacks.md

@@ -16,6 +16,9 @@ Requires Python 3.12 or newer and Dash 3 or 4.
     uv add dash-bucket-upload
     ```
 
+To use Dash's FastAPI backend (Dash 4.3 or newer), install
+`dash-bucket-upload[fastapi]` and see [Flask or FastAPI](backends.md).
+
 The wheel contains the compiled JavaScript. No Node.js is needed to use the
 package.
 
@@ -40,7 +43,7 @@ from dash_bucket_upload import BucketUpload, BucketUploadManager
 
 app = Dash(__name__)
 
-# 1. One manager per app: it registers the upload routes on the Flask server
+# 1. One manager per app: it registers the upload routes on the app's server
 #    and holds the bucket connection.
 mgr = BucketUploadManager(
     app,

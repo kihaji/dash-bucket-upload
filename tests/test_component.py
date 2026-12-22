@@ -17,22 +17,22 @@ def test_manual_api_path():
     assert c.multiple is True
 
 
-def test_manager_wiring(flask_app, moto_endpoint):
-    mgr = make_manager(flask_app, moto_endpoint, max_file_size = 42, allowed_extensions = ['.csv', 'txt'])
+def test_manager_wiring(app, moto_endpoint):
+    mgr = make_manager(app, moto_endpoint, max_file_size = 42, allowed_extensions = ['.csv', 'txt'])
     c = BucketUpload(id = 'x', manager = mgr)
     assert c.apiPath == '/dash-bucket-upload'
     assert c.maxFileSize == 42          # mirrored from server config
     assert c.accept == '.csv,.txt'      # derived from allowed_extensions
 
 
-def test_manager_wiring_unknown_upload_id_raises_early(flask_app, moto_endpoint):
-    mgr = make_manager(flask_app, moto_endpoint)
+def test_manager_wiring_unknown_upload_id_raises_early(app, moto_endpoint):
+    mgr = make_manager(app, moto_endpoint)
     with pytest.raises(KeyError):
         BucketUpload(id = 'x', manager = mgr, upload_id = 'nope')
 
 
-def test_explicit_props_beat_mirrored_config(flask_app, moto_endpoint):
-    mgr = make_manager(flask_app, moto_endpoint, max_file_size = 42)
+def test_explicit_props_beat_mirrored_config(app, moto_endpoint):
+    mgr = make_manager(app, moto_endpoint, max_file_size = 42)
     c = BucketUpload(id = 'x', manager = mgr, max_file_size = 10, accept = '.bin')
     assert c.maxFileSize == 10
     assert c.accept == '.bin'

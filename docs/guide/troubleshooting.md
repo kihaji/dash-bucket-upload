@@ -153,6 +153,13 @@ covering `url_prefix`).
 `ValueError: The name 'dash_bucket_upload_...' is already registered for a different blueprint`
 :   Two managers share a `url_prefix`. Give each its own. See
     [Several managers on one app](multiple-widgets.md#several-managers-on-one-app).
+    On FastAPI the message is `a BucketUploadManager is already mounted at '...'`.
+
+`RuntimeError: Dash 4.2's FastAPI backend consumes the JSON body of custom routes`
+:   Upgrade to Dash 4.3 or newer.
+
+`TypeError: async auth_check/prefix_resolver hooks need the FastAPI backend`
+:   Raised on each request when a hook is `async` on Flask. Use a plain function.
 
 `AssertionError: The setup method 'register_blueprint' can no longer be called on the application`
 :   The manager was created after the app served its first request, for

@@ -1,5 +1,9 @@
 """Server-side half of the BucketUpload widget: per-widget upload configs and
-the Flask routes the browser engine talks to.
+the bucket operations behind the routes the browser engine talks to.
+
+Nothing here depends on the web framework: `_routes_flask.py` and
+`_routes_fastapi.py` mount the operations on the app, and handle requests,
+hooks and body streaming the way their framework wants it.
 
 The routes are deliberately stateless — nothing about an in-progress upload is
 held in server memory, so the widget works unchanged under multi-worker
@@ -12,10 +16,10 @@ from __future__ import annotations
 
 import logging
 import posixpath
-import tempfile
-from collections.abc import Callable, Sequence
+import sys
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import IO, TYPE_CHECKING, Any, Literal
 
 import flask
 from botocore.exceptions import BotoCoreError, ClientError, ConnectTimeoutError, ReadTimeoutError
@@ -29,13 +33,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-PrefixResolver = Callable[[flask.Request, 'UploadConfig'], 'str | None']
+# `request` is the framework's own object: flask.Request or fastapi.Request.
+# It is typed Any so hooks can annotate whichever one they use.
+PrefixResolver = Callable[[Any, 'UploadConfig'], 'str | None | Awaitable[str | None]']
 """`(request, config) -> prefix | None`: the key prefix for the caller making
-`request`, or `None` to refuse it (HTTP 403)."""
+`request`, or `None` to refuse it (HTTP 403). May be async on FastAPI."""
+
+AuthCheck = Callable[[Any], 'bool | Awaitable[bool]']
+"""`(request) -> bool`: whether to allow `request`. May be async on FastAPI."""
 
 SIGN_BATCH_MAX = 100
-_RELAY_READ_CHUNK = 1 * MiB
-_RELAY_SPOOL_MAX = 8 * MiB
 
 
 def _pick(neutral_name: str, neutral: Any, alias_name: str, alias: Any) -> Any:
@@ -72,7 +79,8 @@ class UploadConfig:
         presign_expiration: Lifetime of presigned part URLs in seconds
             (direct mode). Expired URLs are refreshed automatically.
         prefix_resolver: `(request, config) -> prefix | None`, called with the
-            `flask.Request` on every route. Its result replaces `prefix` for
+            framework's request object (`flask.Request` or `fastapi.Request`)
+            on every route; may be async on FastAPI. Its result replaces `prefix` for
             that request, both for new keys and for checking keys on follow-up
             calls, so a caller can only touch uploads under its own prefix.
             Returning `None` or a blank prefix rejects the request with HTTP
@@ -90,17 +98,35 @@ class UploadConfig:
     prefix_resolver: PrefixResolver | None = None
 
 
+@dataclass(frozen = True)
+class _PartTarget:
+    """A validated relay `/part` request, before its body is read."""
+    bucket: str
+    key: str
+    s3_upload_id: str
+    part_number: int
+    max_bytes: int
+
+    def check_size(self, received: int) -> None:
+        if received > self.max_bytes:
+            raise UploadValidationError('part exceeds the maximum part size', status = 413)
+
+
 class BucketUploadManager:
-    """Registers the upload routes on a Dash (or Flask) app and holds the
-    object-store client plus the per-widget `UploadConfig`s.
+    """Registers the upload routes on a Dash app and holds the object-store
+    client plus the per-widget `UploadConfig`s.
+
+    Works with Dash's Flask backend (the default) and its FastAPI backend
+    (`Dash(backend='fastapi')`, Dash 4.3 or newer); the backend is detected
+    from the app.
 
     Works with any S3-compatible store: AWS S3 (leave `endpoint_url` unset),
     MinIO, Ceph RGW, OpenStack Swift with the s3api middleware, and so on.
     Point `endpoint_url` at the store and pass its access/secret key pair.
 
-    Construct it once, at import time, before the app starts serving: the
-    routes are a Flask blueprint, and Flask refuses new blueprints after the
-    first request.
+    Construct it once, at import time, before the app starts serving, so that
+    every worker process has the routes. (Flask also refuses new routes after
+    the first request.)
 
     Examples:
         >>> app = Dash(__name__)
@@ -110,8 +136,8 @@ class BucketUploadManager:
         >>> layout = BucketUpload(id='up', manager=mgr)
 
     Args:
-        app: The `dash.Dash` app (or a bare `flask.Flask` server) to mount the
-            routes on.
+        app: The `dash.Dash` app (or a bare `flask.Flask` or `fastapi.FastAPI`
+            server) to mount the routes on.
         endpoint_url: URL of the S3-compatible endpoint, e.g.
             `'http://minio:9000'`. Leave unset for AWS S3.
         region: Signing region. Required by AWS; other stores usually accept
@@ -152,8 +178,10 @@ class BucketUploadManager:
             another's upload. See `UploadConfig.prefix_resolver`.
         url_prefix: URL path the routes are mounted under. Each manager on one
             app needs its own.
-        auth_check: Called with the `flask.Request` before every route; return
+        auth_check: Called with the framework's request object
+            (`flask.Request` or `fastapi.Request`) before every route; return
             `False` to reject with HTTP 403. The routes are open without it.
+            On FastAPI it may be async; a plain function runs in the threadpool.
         key_generator: `(config, sanitized_filename) -> key` replacement for
             the default `<prefix>/<uuid4>/<filename>` scheme. Generated keys
             must still match that shape, because the stateless routes check
@@ -161,9 +189,16 @@ class BucketUploadManager:
             config passed in carries the resolved prefix.
 
     Raises:
-        TypeError: `app` is neither a Dash nor a Flask app.
-        ValueError: A neutral parameter and its alias were both given.
+        TypeError: `app` is not a Dash, Flask or FastAPI app.
+        ValueError: A neutral parameter and its alias were both given, or
+            another manager already uses `url_prefix` on this app.
+        RuntimeError: The app uses the FastAPI backend of Dash 4.2, which
+            breaks custom routes.
     """
+
+    _RELAY_CHUNK = 1 * MiB
+    _RELAY_SPOOL_MAX = 8 * MiB
+    _HANDLED_ERRORS = (UploadValidationError, ClientError, BotoCoreError)
 
     def __init__(
         self,
@@ -194,12 +229,18 @@ class BucketUploadManager:
         presign_expiration: int = 3600,
         prefix_resolver: PrefixResolver | None = None,
         url_prefix: str = '/dash-bucket-upload',
-        auth_check: Callable[[flask.Request], bool] | None = None,
+        auth_check: AuthCheck | None = None,
         key_generator: Callable[[UploadConfig, str], str] | None = None,
     ):
-        server = getattr(app, 'server', app)  # dash.Dash -> flask.Flask
-        if not isinstance(server, flask.Flask):
-            raise TypeError('app must be a dash.Dash or flask.Flask instance')
+        server = getattr(app, 'server', app)  # dash.Dash -> flask.Flask | fastapi.FastAPI
+        # FastAPI is optional; if it was never imported, server can't be one.
+        fastapi = sys.modules.get('fastapi')
+        is_fastapi = fastapi is not None and isinstance(server, fastapi.FastAPI)
+        if not is_fastapi and not isinstance(server, flask.Flask):
+            raise TypeError(
+                'app must be a dash.Dash (Flask or FastAPI backend), flask.Flask or fastapi.FastAPI instance, '
+                f'not one served by {type(server).__module__}.{type(server).__qualname__}'
+            )
 
         if s3_client is not None:
             self._s3 = s3_client
@@ -236,7 +277,12 @@ class BucketUploadManager:
         if bucket is not None:
             self._configs['default'] = self._defaults
 
-        self._register_routes(server)
+        if is_fastapi:
+            from . import _routes_fastapi
+            _routes_fastapi.register_routes(self, server)  # pyright: ignore[reportArgumentType]
+        else:
+            from . import _routes_flask
+            _routes_flask.register_routes(self, server)
 
     # -- configuration -----------------------------------------------------
 
@@ -322,92 +368,70 @@ class BucketUploadManager:
                 f'(known: {sorted(self._configs)})'
             ) from None
 
-    # -- route plumbing ----------------------------------------------------
+    # -- request handling, shared by the framework adapters ----------------
 
-    def _register_routes(self, server: flask.Flask) -> None:
-        # Blueprint name must be unique per manager so one app can mount
-        # several managers under different url prefixes.
-        name = 'dash_bucket_upload_' + self._url_prefix.strip('/').replace('/', '_')
-        bp = flask.Blueprint(name, __name__, url_prefix = self._url_prefix)
-
-        bp.before_request(self._guard)
-        bp.post('/create')(self._route_create)
-        bp.post('/sign-parts')(self._route_sign_parts)
-        bp.put('/part')(self._route_part)
-        bp.post('/complete')(self._route_complete)
-        bp.post('/abort')(self._route_abort)
-        bp.register_error_handler(UploadValidationError, self._handle_validation_error)
-        bp.register_error_handler(ClientError, self._handle_client_error)
-        bp.register_error_handler(BotoCoreError, self._handle_botocore_error)
-
-        server.register_blueprint(bp)
-
-    def _guard(self):
-        if self._auth_check is not None and not self._auth_check(flask.request):
-            return flask.jsonify({'error': 'not authorized'}), 403
-        return None
+    def _json_operations(self) -> dict[str, Callable[[UploadConfig, dict], dict]]:
+        """The POST routes: path -> `(config, body) -> response payload`."""
+        return {
+            '/create': self._create,
+            '/sign-parts': self._sign_parts,
+            '/complete': self._complete,
+            '/abort': self._abort,
+        }
 
     @staticmethod
-    def _handle_validation_error(err: UploadValidationError):
-        return flask.jsonify({'error': str(err)}), err.status
-
-    @staticmethod
-    def _handle_client_error(err: ClientError):
-        # The store answered with an error. Only the code goes to the browser;
-        # the full message (which can name buckets/ARNs) stays in the server log.
-        code = err.response.get('Error', {}).get('Code', 'S3Error')
-        logger.warning('dash-bucket-upload: %s %s: %s', flask.request.path, err.operation_name, err)
-        return flask.jsonify({'error': f'bucket operation failed: {code}'}), 502
-
-    @staticmethod
-    def _handle_botocore_error(err: BotoCoreError):
-        # Client-side failures: unreachable endpoint, TLS, timeouts, missing
-        # credentials. Without this they surface as a bare 500 (or, after
-        # botocore's retries, a reverse-proxy 502 the operator can't trace).
+    def _error_response(err: Exception, path: str) -> tuple[dict, int]:
+        """JSON payload and status for one of `_HANDLED_ERRORS`."""
+        if isinstance(err, UploadValidationError):
+            return {'error': str(err)}, err.status
+        if isinstance(err, ClientError):
+            # The store answered with an error. Only the code goes to the browser;
+            # the full message (which can name buckets/ARNs) stays in the server log.
+            code = err.response.get('Error', {}).get('Code', 'S3Error')
+            logger.warning('dash-bucket-upload: %s %s: %s', path, err.operation_name, err)
+            return {'error': f'bucket operation failed: {code}'}, 502
+        # BotoCoreError, i.e. client-side failures: unreachable endpoint, TLS,
+        # timeouts, missing credentials. Without this they surface as a bare 500
+        # (or, after botocore's retries, a reverse-proxy 502 the operator can't trace).
         name = type(err).__name__
-        logger.error('dash-bucket-upload: %s: %s: %s', flask.request.path, name, err)
+        logger.error('dash-bucket-upload: %s: %s: %s', path, name, err)
         status = 504 if isinstance(err, (ConnectTimeoutError, ReadTimeoutError)) else 502
-        return flask.jsonify({'error': f'bucket request failed: {name}'}), status
+        return {'error': f'bucket request failed: {name}'}, status
 
-    def _json_body(self) -> dict:
-        body = flask.request.get_json(silent = True)
-        if not isinstance(body, dict):
-            raise UploadValidationError('request body must be a JSON object')
-        return body
-
-    def _config_for_caller(self, body: dict) -> UploadConfig:
-        upload_id = body.get('uploadId')
+    def _lookup_config(self, upload_id: object) -> UploadConfig:
+        """The config a request names, before any `prefix_resolver` runs."""
         if not isinstance(upload_id, str):
             raise UploadValidationError('uploadId is required')
         cfg = self._configs.get(upload_id)
         if cfg is None:
             raise UploadValidationError(f'unknown uploadId {upload_id!r}', status = 404)
-        if cfg.prefix_resolver is None:
-            return cfg
-        prefix = cfg.prefix_resolver(flask.request, cfg)
+        return cfg
+
+    @staticmethod
+    def _with_prefix(cfg: UploadConfig, prefix: str | None) -> UploadConfig:
+        """`cfg` with the prefix its `prefix_resolver` returned for the caller."""
         # A blank prefix would put every such caller in the bucket root, together.
         if prefix is None or not prefix.strip().strip('/'):
             raise UploadValidationError('no upload prefix for this caller', status = 403)
         return replace(cfg, prefix = prefix)
 
-    def _checked_key(self, cfg: UploadConfig, body: dict) -> str:
-        key = body.get('key')
+    @staticmethod
+    def _checked_key(cfg: UploadConfig, params: Mapping[str, Any]) -> str:
+        key = params.get('key')
         if not isinstance(key, str) or not key_matches(cfg.prefix, key):
             raise UploadValidationError('key does not belong to this upload configuration', status = 403)
         return key
 
     @staticmethod
-    def _s3_upload_id_from(body: dict) -> str:
-        s3_upload_id = body.get('s3UploadId')
+    def _s3_upload_id_from(params: Mapping[str, Any]) -> str:
+        s3_upload_id = params.get('s3UploadId')
         if not isinstance(s3_upload_id, str) or not s3_upload_id:
             raise UploadValidationError('s3UploadId is required')
         return s3_upload_id
 
-    # -- routes ------------------------------------------------------------
+    # -- operations --------------------------------------------------------
 
-    def _route_create(self):
-        body = self._json_body()
-        cfg = self._config_for_caller(body)
+    def _create(self, cfg: UploadConfig, body: dict) -> dict:
         filename = validate_upload(cfg, body.get('filename'), body.get('size'), body.get('contentType'))
 
         if self._key_generator is not None:
@@ -420,17 +444,15 @@ class BucketUploadManager:
             Key = key,
             ContentType = body.get('contentType') or 'application/octet-stream',
         )
-        return flask.jsonify({
+        return {
             'bucket': cfg.bucket,
             'key': key,
             's3UploadId': created['UploadId'],
             'partSize': compute_part_size(body.get('size', 0), cfg.part_size),
             'mode': cfg.mode,
-        })
+        }
 
-    def _route_sign_parts(self):
-        body = self._json_body()
-        cfg = self._config_for_caller(body)
+    def _sign_parts(self, cfg: UploadConfig, body: dict) -> dict:
         if cfg.mode != 'direct':
             raise UploadValidationError('sign-parts is only available in direct mode', status = 403)
         key = self._checked_key(cfg, body)
@@ -453,16 +475,15 @@ class BucketUploadManager:
             )
             for n in part_numbers
         }
-        return flask.jsonify({'urls': urls})
+        return {'urls': urls}
 
-    def _route_part(self):
-        args = flask.request.args
-        body = {'uploadId': args.get('uploadId'), 'key': args.get('key'), 's3UploadId': args.get('s3UploadId')}
-        cfg = self._config_for_caller(body)
+    def _part_target(self, cfg: UploadConfig, args: Mapping[str, str]) -> _PartTarget:
+        """Validate a relay `/part` request from its query string alone, so bad
+        requests are refused before their body is read."""
         if cfg.mode != 'relay':
             raise UploadValidationError('part upload is only available in relay mode', status = 403)
-        key = self._checked_key(cfg, body)
-        s3_upload_id = self._s3_upload_id_from(body)
+        key = self._checked_key(cfg, args)
+        s3_upload_id = self._s3_upload_id_from(args)
         try:
             part_number = int(args.get('partNumber', ''))
         except ValueError:
@@ -470,35 +491,29 @@ class BucketUploadManager:
         if not 1 <= part_number <= 10000:
             raise UploadValidationError('partNumber must be in [1, 10000]')
 
-        # Stream the request body into a bounded spool — never the whole file,
-        # and never request.data (which would buffer the body in memory).
-        # boto3's upload_part needs a seekable, length-known body for SigV4.
-        max_bytes = (cfg.part_size or MAX_PART) + 1 * MiB
-        received = 0
-        with tempfile.SpooledTemporaryFile(max_size = _RELAY_SPOOL_MAX) as spool:
-            stream = flask.request.stream
-            while True:
-                chunk = stream.read(_RELAY_READ_CHUNK)
-                if not chunk:
-                    break
-                received += len(chunk)
-                if received > max_bytes:
-                    raise UploadValidationError('part exceeds the maximum part size', status = 413)
-                spool.write(chunk)
-            spool.seek(0)
-            result = self._s3.upload_part(
-                Bucket = cfg.bucket,
-                Key = key,
-                UploadId = s3_upload_id,
-                PartNumber = part_number,
-                Body = spool,
-                ContentLength = received,
-            )
-        return flask.jsonify({'partNumber': part_number, 'etag': result['ETag']})
+        return _PartTarget(
+            bucket = cfg.bucket,
+            key = key,
+            s3_upload_id = s3_upload_id,
+            part_number = part_number,
+            max_bytes = (cfg.part_size or MAX_PART) + 1 * MiB,
+        )
 
-    def _route_complete(self):
-        body = self._json_body()
-        cfg = self._config_for_caller(body)
+    def _upload_part(self, target: _PartTarget, spool: IO[bytes], received: int) -> dict:
+        # boto3's upload_part needs a seekable, length-known body for SigV4,
+        # which is why the adapters spool the part instead of piping it through.
+        spool.seek(0)
+        result = self._s3.upload_part(
+            Bucket = target.bucket,
+            Key = target.key,
+            UploadId = target.s3_upload_id,
+            PartNumber = target.part_number,
+            Body = spool,
+            ContentLength = received,
+        )
+        return {'partNumber': target.part_number, 'etag': result['ETag']}
+
+    def _complete(self, cfg: UploadConfig, body: dict) -> dict:
         key = self._checked_key(cfg, body)
         s3_upload_id = self._s3_upload_id_from(body)
 
@@ -526,18 +541,16 @@ class BucketUploadManager:
         )
         # The client's size claim is never trusted; ask the bucket.
         head = self._s3.head_object(Bucket = cfg.bucket, Key = key)
-        return flask.jsonify({
+        return {
             'bucket': cfg.bucket,
             'key': key,
             'filename': posixpath.basename(key),
             'size': head['ContentLength'],
             'etag': completed.get('ETag', head.get('ETag', '')),
-        })
+        }
 
-    def _route_abort(self):
-        body = self._json_body()
-        cfg = self._config_for_caller(body)
+    def _abort(self, cfg: UploadConfig, body: dict) -> dict:
         key = self._checked_key(cfg, body)
         s3_upload_id = self._s3_upload_id_from(body)
         self._s3.abort_multipart_upload(Bucket = cfg.bucket, Key = key, UploadId = s3_upload_id)
-        return flask.jsonify({'aborted': True})
+        return {'aborted': True}

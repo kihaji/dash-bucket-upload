@@ -15,9 +15,13 @@ PyPI: `dash-bucket-upload`, import: `dash_bucket_upload`, component: `BucketUplo
   (`partSize.js`, `retry.js`, `speed.js`) are the vitest targets.
 - `src/lib/ui/` — presentational dropzone/file list; inline styles only (no
   CSS files) to stay airgap-safe.
-- `dash_bucket_upload/manager.py` — `BucketUploadManager` registers Flask
-  routes (`create`, `sign-parts`, `part`, `complete`, `abort`) under
-  `url_prefix`. Routes are stateless: non-create routes validate the submitted
+- `dash_bucket_upload/manager.py` — `BucketUploadManager`: configs plus the
+  framework-neutral operations behind the routes (`create`, `sign-parts`,
+  `part`, `complete`, `abort`) under `url_prefix`. Mounted by
+  `_routes_flask.py` or `_routes_fastapi.py`, which own request parsing, hooks
+  and body streaming; keep both behaving identically. FastAPI is optional: only
+  `_routes_fastapi.py` may import it, and boto3 calls there must go through the
+  threadpool. Routes are stateless: non-create routes validate the submitted
   key against the config's prefix pattern (`_keys.key_matches`) instead of a
   server-side registry — keep it that way (gunicorn multi-worker safety).
 - `dash_bucket_upload/component.py` — hand-written wrapper (snake_case props,
@@ -51,6 +55,10 @@ PyPI: `dash-bucket-upload`, import: `dash_bucket_upload`, component: `BucketUplo
 - Python suite runs against a `ThreadedMotoServer` by default; set
   `BUCKET_UPLOAD_S3_ENDPOINT` (+ `_ACCESS_KEY`/`_SECRET_KEY`) to run the same
   suite against real MinIO (`examples/docker-compose.minio.yml`).
+- The `app`/`client` fixtures run every route test on both the Flask and
+  FastAPI backends; framework-specific behavior goes in `test_backends.py`.
+- `uv run` re-syncs to uv.lock: to test another Dash version, `uv pip install`
+  it and set `UV_NO_SYNC=1`.
 - Browser smoke test gated by `BUCKET_UPLOAD_BROWSER_TESTS=1` (needs Chrome).
 - vitest gotcha: a function returned from a vitest hook is called as teardown —
   always wrap `mock.mockReset()` in braces inside `beforeEach`.

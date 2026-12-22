@@ -51,7 +51,7 @@ def s3(moto_endpoint):
     client.delete_bucket(Bucket = BUCKET)
 
 
-def make_manager(flask_app, moto_endpoint, **kwargs):
+def make_manager(app, moto_endpoint, **kwargs):
     defaults = dict(
         endpoint_url = moto_endpoint,
         region = REGION,
@@ -61,27 +61,69 @@ def make_manager(flask_app, moto_endpoint, **kwargs):
         prefix = 'incoming',
     )
     defaults.update(kwargs)
-    return BucketUploadManager(flask_app, **defaults)
+    return BucketUploadManager(app, **defaults)
 
 
-@pytest.fixture
-def flask_app():
+def dash_has_fastapi():
+    """Whether the installed Dash has a FastAPI backend we support (4.3+)."""
+    import dash
+    return tuple(int(n) for n in dash.__version__.split('.')[:2]) >= (4, 3)
+
+
+class FastAPIClient:
+    """Starlette's TestClient behind the subset of Flask's test-client API the
+    tests use, so every route test runs unchanged against both backends."""
+
+    def __init__(self, app):
+        from fastapi.testclient import TestClient
+        self._client = TestClient(app)
+
+    def _request(self, method, path, *, json = None, data = None, headers = None, content_type = None):
+        headers = dict(headers or {})
+        if content_type:
+            headers['Content-Type'] = content_type
+        resp = self._client.request(method, path, json = json, content = data, headers = headers)
+        resp.get_json = resp.json
+        return resp
+
+    def post(self, path, **kwargs):
+        return self._request('POST', path, **kwargs)
+
+    def put(self, path, **kwargs):
+        return self._request('PUT', path, **kwargs)
+
+
+def make_client(app):
     import flask
-    app = flask.Flask(__name__)
-    app.config['TESTING'] = True
-    return app
+    return app.test_client() if isinstance(app, flask.Flask) else FastAPIClient(app)
+
+
+@pytest.fixture(params = ['flask', 'fastapi'])
+def app(request):
+    """The server of a real Dash app on each backend, so Dash's own hooks and
+    middleware sit in front of the upload routes as they do in production."""
+    from dash import Dash, html
+    if request.param == 'fastapi':
+        if not dash_has_fastapi():
+            pytest.skip('this Dash version has no usable FastAPI backend')
+        dash_app = Dash(__name__, backend = 'fastapi')
+    else:
+        dash_app = Dash(__name__)
+        dash_app.server.config['TESTING'] = True
+    dash_app.layout = html.Div()
+    return dash_app.server
 
 
 @pytest.fixture
-def direct_manager(flask_app, s3, moto_endpoint):
-    return make_manager(flask_app, moto_endpoint, mode = 'direct')
+def direct_manager(app, s3, moto_endpoint):
+    return make_manager(app, moto_endpoint, mode = 'direct')
 
 
 @pytest.fixture
-def relay_manager(flask_app, s3, moto_endpoint):
-    return make_manager(flask_app, moto_endpoint, mode = 'relay')
+def relay_manager(app, s3, moto_endpoint):
+    return make_manager(app, moto_endpoint, mode = 'relay')
 
 
 @pytest.fixture
-def client(flask_app):
-    return flask_app.test_client()
+def client(app):
+    return make_client(app)

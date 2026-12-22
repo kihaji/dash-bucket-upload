@@ -1,7 +1,7 @@
 import { xhrPut } from '../xhrPut';
 
 /**
- * Relay transport: PUT each part to the widget's Flask route, which streams it
+ * Relay transport: PUT each part to the widget's server route, which streams it
  * into the bucket server-side. Same one-request-per-part shape as the direct
  * transport so the fileUpload state machine is transport-agnostic.
  */
